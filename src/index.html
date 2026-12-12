@@ -112,6 +112,7 @@
         <label>Starting folder<input id="start-path" value="~" placeholder="~"></label>
       </div>
       <small id="protocol-note" class="credential-storage"></small>
+      <label class="credential-toggle" title="After sudo su, sudo -i or sudo -s in the terminal, the file pane browses as that user too. To do so the app reads the host's process list after each command and may offer your login password to sudo. Untick to switch both off for this connection."><input id="follow-sudo" type="checkbox" checked> File pane follows <code>sudo su</code> in the terminal</label>
       <div class="connect-actions">
         <button id="cancel-connect" class="hidden" type="button">Back to sessions</button>
         <button class="primary connect-button" type="submit">Connect</button>
@@ -140,7 +141,6 @@
             <input id="search" type="search" placeholder="Search names, or paths with /"
               title="report — name contains it&#10;logs/report — path below this folder contains it&#10;/var/log/rep — whole remote path contains it&#10;*.log or report-?.txt — wildcard pattern"
               aria-label="Search file and folder names or paths">
-            <button id="clear-search" title="Clear search" disabled>×</button>
             <select id="search-scope" aria-label="Search scope">
               <option value="recursive">Subfolders</option>
               <option value="current">Current folder</option>
@@ -172,12 +172,13 @@
             <tbody id="file-rows"></tbody>
           </table>
         </div>
-        <footer class="statusbar"><span id="file-message">Ready</span><span id="file-count"></span></footer>
+        <footer class="statusbar"><span id="file-message">Ready</span><button id="cancel-transfer" type="button" class="hidden" title="Stop the upload or download in progress. Files already copied are kept.">Cancel</button><span id="file-count"></span></footer>
       </section>
       <div id="gutter" class="gutter"></div>
       <section class="pane terminal-pane">
         <div class="terminal-toolbar">
           <strong>Terminal</strong><span class="spacer"></span>
+          <button id="terminal-settings" title="How copying and closing behave">⚙ Settings</button>
           <button id="terminal-help">? Help</button>
           <button id="restart-terminal">⟳ Restart</button>
         </div>

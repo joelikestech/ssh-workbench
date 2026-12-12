@@ -153,7 +153,7 @@ and mouse action, including the file pane and drag-and-drop ones.
 | `Shift`+drag | Select **and copy**, including while a remote program holds the mouse |
 | Middle-drag (scroll wheel held) | Select **and copy**, as `Shift`+drag does |
 | Double-click / triple-click | Select a word / a line |
-| `Enter` after a mouse selection | Copy and clear it, instead of reaching the shell |
+| `Enter` after a mouse selection | An ordinary Enter. With **Enter copies a mouse selection** switched on in ⚙ Settings: copy and clear it, instead of reaching the shell |
 | Right-click | Copy the selection; paste text when nothing is selected (never uploads a screenshot or files) |
 | `Ctrl+C` | Copy the selection, or send SIGINT when there is none |
 | `Ctrl+Insert` | Copy the selection |
@@ -168,7 +168,52 @@ carries its own end-of-paste marker (`ESC [201~`) cannot end the shell's bracket
 paste early and have the rest run as typed commands.
 
 A copy longer than the clipboard channel takes at once (200,000 characters) is cut
-there, and the status line says so instead of reporting it as copied.
+there, and the status line says so instead of reporting it as copied. A *paste*
+longer than that is not sent at all — the cut could fall in the middle of a command
+— and the status line says how long the clipboard was.
+
+### Copying from tmux or vim on the server
+
+A program on the server can ask to put text on *this* computer's clipboard (the
+OSC 52 escape sequence), which is how a yank in `tmux` or `nvim` reaches the local
+clipboard over SSH. It is off by default, because anything the server prints can do
+it — `cat` of a file included. Switch on **Let programs on the server copy to this
+computer's clipboard** in ⚙ Settings; each such copy is then announced in the
+status line. While it is off, the first attempt in a tab says so once. Programs can
+never *read* your clipboard, whatever the setting.
+
+### Terminal settings
+
+**⚙ Settings** in the terminal toolbar holds the choices that are a matter of
+habit. They are saved on this computer and apply to every window and connection.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Enter copies a mouse selection | off | The Windows console habit. Off, `Enter` is always `Enter`, so a command typed before something was selected runs at the first press |
+| Let programs on the server copy to this computer's clipboard | off | OSC 52, for `tmux` and `vim` |
+| Ask before closing a connected tab or window | on | See below |
+
+### Closing a tab or a window
+
+Closing a tab ends its session at once: the shell, whatever is running in it, any
+transfer part way through, and text in the editor that has not been saved. Closing
+a window does that to every tab in it. So the tab's **×**, `Ctrl+Shift+W`,
+**Disconnect** and the window's own close button ask first when there is something
+to lose, and say what. **Cancel** has the focus.
+
+A running transfer or an unsaved edit is always asked about. A tab or window that
+is only connected is asked about too, unless **Ask before closing a connected tab
+or window** is switched off in ⚙ Settings.
+
+### Unfinished copies from interrupted transfers
+
+A file being uploaded is written under a hidden temporary name
+(`.name.swb-xxxxxxxx.part`) and takes its real name only when complete. If the
+connection drops or the application is closed part way, that copy is left on the
+server, because there was no connection left to remove it over. When a folder is
+listed, any such copy that has not been written to for a day is removed, and the
+status line says so. The same is done on this computer, in the folder a download
+is going to.
 
 Remote programs that ask for the mouse — `vim`, `tmux`, `less`, `htop` — receive
 clicks, drags, and wheel movement in both the classic `ESC [ M` and the SGR
@@ -183,7 +228,7 @@ where the drag began is selected and copied. The program has still seen the clic
 A selection is a rectangle of screen, so a block copied out of indented output
 carries the depth it happened to be printed at. Every way of copying therefore
 removes the indentation that **all** the selected lines share — `Shift`+drag,
-right-click, `Enter`, `Ctrl+C`, `Ctrl+Insert` — and the file pane says so when it
+right-click, `Enter` (where that is switched on), `Ctrl+C`, `Ctrl+Insert` — and the file pane says so when it
 has happened.
 
 Only the shared part goes, so the structure inside the block survives, which is
@@ -223,7 +268,7 @@ selection stretched back to a line at the left margin shares no indentation to
 remove, which is the other half of why the indentation came off only sometimes.
 
 The trade is xterm's `Shift`+click-to-extend, which is gone while the mouse is
-local: drag to select, and `Enter`, right-click or `Ctrl+C` to copy. Inside a
+local: drag to select, and right-click or `Ctrl+C` to copy. Inside a
 program that has taken the mouse — `vim`, `tmux`, `less` — nothing changes, because
 there `Shift` is what takes the drag back and already starts a selection.
 
@@ -256,6 +301,16 @@ password is sent to sudo as soon as it asks, whatever its prompt says, so PAM
 prompts from LDAP, SSSD or Kerberos work too. Declining leaves the pane as the login user until the
 terminal changes user again. When the change happens in a tab that is not the one
 shown, the question waits until that tab is shown rather than being declined.
+
+Both the original `sudo` and `sudo-rs` — the default on Ubuntu 25.10 and later,
+which words its messages differently — are recognised.
+
+**Switching it off.** Following is on by default and is a setting of each
+connection: untick **File pane follows `sudo su` in the terminal** on the connection
+form, and it is saved with the connection. With it off the app runs nothing on the
+host behind the terminal — no process listing after each command, no `sudo` of its
+own — and does not keep the login password for sudo. The file pane then always
+browses as the user who logged in.
 
 Limits: it needs SFTP (not SCP mode), `ps` and `sudo` on the host, and a host that
 lets the login user see other users' processes (`/proc` mounted with `hidepid`
@@ -466,6 +521,57 @@ use `Ctrl+V`.
 Names are generated from the local clock and checked against the folder, so a
 second paste in the same second never overwrites the first. Pasted images are
 capped at 20 MB.
+
+## Transfer progress and Cancel
+
+While an upload or download runs, the status line under the file list shows the
+file being copied, how much of it has moved, and how many files are already done:
+
+```
+Uploading backup.tar · 486.0 MB of 3.0 GB (15%) · 2 files done, 1.2 MB in all
+```
+
+**Cancel**, beside it, stops the transfer in that tab. It takes effect in the
+middle of a file, not only between files. The file that was being copied is
+abandoned and its temporary copy removed, so nothing partial is left under a real
+name on either side; files that had already finished are kept, and the message
+says how many. Dragging remote items out to the desktop prepares them with a
+download first, so it shows the same progress and can be cancelled the same way.
+
+## Terminal speed
+
+Three things keep the terminal quick:
+
+- **Keystrokes are sent as typed.** The connection asks the operating system not to
+  hold small packets back (`TCP_NODELAY`), as OpenSSH's own client does. Without it
+  every character waited an extra round trip before it was sent: on a 60 ms link,
+  160 ms per keystroke instead of 60, with fast typing arriving in clumps.
+- **Output is batched and held back.** What the shell prints is gathered into a few
+  messages per frame instead of one per SSH packet, and when the window falls
+  behind on drawing it the shell's channel is paused, so the program on the host
+  waits exactly as it would on a slow real terminal. `cat` of a huge log no longer
+  stalls the window or queues output without limit, and `Ctrl`+`C` acts on what is
+  on screen rather than on something seconds behind it.
+- **The terminal is drawn on the graphics card** (WebGL) where one is usable, and
+  falls back to the plain renderer where it is not, or if the graphics context is
+  lost later. To force the plain renderer — for a driver that draws it wrong —
+  start the app with `--dom-terminal` or set `SSH_WORKBENCH_DOM_TERMINAL=1`.
+
+## If something goes wrong
+
+- **A window stops working** (its page crashes or runs out of memory): the window
+  is reloaded on its own and says so on the connection screen. The sessions that
+  were in it are closed, because the tabs they belonged to are gone; other windows
+  are untouched. A window that fails twice in a row is closed with an explanation
+  rather than reloaded in a loop.
+- **A window stops responding**: you are asked whether to wait or reload it.
+- **An unexpected error in the application itself**: sessions stay connected, and
+  you are told once rather than once per error.
+
+In each case the details are appended to `crash.log` in the application's data
+folder (`%APPDATA%\SSH Workbench` on Windows, `~/.config/SSH Workbench` on Linux,
+`~/Library/Application Support/SSH Workbench` on macOS). It holds error text and
+versions, never credentials, and is the thing to attach to a bug report.
 
 ## Drag and drop
 
@@ -783,3 +889,7 @@ control characters:
 npm run e2e              # needs a display
 xvfb-run -a npm run e2e  # headless machines
 ```
+
+The end-to-end scripts run the app with the plain terminal renderer
+(`SSH_WORKBENCH_DOM_TERMINAL=1`, which they set themselves), because they read the
+terminal's text out of the page and the WebGL renderer draws to a canvas.

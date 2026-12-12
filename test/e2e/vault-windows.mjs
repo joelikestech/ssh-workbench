@@ -20,6 +20,10 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
+
+// These tests read the terminal's text out of the page, which only the plain
+// renderer puts there; the application draws on the graphics card otherwise.
+process.env.SSH_WORKBENCH_DOM_TERMINAL = "1";
 const { startTestServer } = require("../helpers/ssh-test-server.js");
 const { utils } = require("ssh2");
 

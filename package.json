@@ -1,6 +1,6 @@
 {
   "name": "ssh-workbench",
-  "version": "0.12.1",
+  "version": "0.12.3",
   "description": "Standalone SSH terminal and SFTP file explorer",
   "main": "main.js",
   "author": "SSH Workbench contributors",
@@ -18,11 +18,12 @@
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-unicode11": "0.8.0",
+    "@xterm/addon-webgl": "0.18.0",
     "@xterm/xterm": "^5.5.0",
     "ssh2": "^1.17.0"
   },
   "devDependencies": {
-    "electron": "43.7.7",
+    "electron": "43.8.10",
     "electron-builder": "^26.0.12",
     "esbuild": "^0.25.9"
   },

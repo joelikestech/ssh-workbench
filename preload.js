@@ -132,6 +132,8 @@ contextBridge.exposeInMainWorld("sshWorkbench", Object.freeze({
   }),
   windows: Object.freeze({
     create: () => ipcRenderer.invoke("windows:create"),
+    // One-way: what closing this window would lose that only the page knows.
+    closingState: (state) => ipcRenderer.send("window:closing-state", state),
   }),
   sessions: Object.freeze({
     create: () => ipcRenderer.invoke("sessions:create"),
@@ -220,6 +222,9 @@ contextBridge.exposeInMainWorld("sshWorkbench", Object.freeze({
     pasteClipboardImage: (id, directory) =>
       queueUpload(() => ipcRenderer.invoke("files:paste-clipboard-image", id, directory)),
     download: (id, items) => ipcRenderer.invoke("files:download", id, items),
+    // How far an upload or download has got, and the way to stop one.
+    onTransferProgress: (callback) => subscribe("transfer:progress", callback),
+    cancelTransfers: (id) => ipcRenderer.invoke("files:cancel-transfers", id),
     startDrag: (id, items) => ipcRenderer.invoke("files:start-drag", id, items),
   }),
   terminal: Object.freeze({
@@ -227,11 +232,16 @@ contextBridge.exposeInMainWorld("sshWorkbench", Object.freeze({
     input: (id, data) => ipcRenderer.send("terminal:input", id, data),
     binary: (id, data) => ipcRenderer.send("terminal:binary", id, data),
     resize: (id, columns, rows) => ipcRenderer.send("terminal:resize", id, columns, rows),
+    // Tells the main process how much output has been drawn, so it can hold the
+    // remote shell back while the terminal is behind.
+    ack: (id, count) => ipcRenderer.send("terminal:ack", id, count),
     onData: (callback) => subscribe("terminal:data", callback),
     onExit: (callback) => subscribe("terminal:exit", callback),
   }),
   clipboard: Object.freeze({
     read: () => ipcRenderer.invoke("clipboard:read"),
+    // `{ text, length, truncated }`, so a paste that would be cut short can be refused.
+    readForPaste: () => ipcRenderer.invoke("clipboard:read-for-paste"),
     write: (text) => ipcRenderer.invoke("clipboard:write", text),
   }),
   dialogs: Object.freeze({

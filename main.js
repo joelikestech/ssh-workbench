@@ -11,6 +11,7 @@ const { SshManager } = require("./lib/ssh-manager");
 const { Vault, MIN_PASSWORD, DEFAULT_MINUTES } = require("./lib/vault");
 const { sameInstallation, installationPath, installedVersion } = require("./lib/installation");
 const { listCopies, otherInstallations, sameProcess } = require("./lib/running-copies");
+const { TerminalFeed } = require("./lib/terminal-feed");
 
 const MAX_WINDOWS = 8;
 const MAX_SESSIONS_PER_WINDOW = 8;
@@ -47,6 +48,68 @@ function writeStartupTiming() {
       `milliseconds since the process started\n${report}\n`);
   } catch { /* nowhere to write it */ }
 }
+
+// The terminal is drawn on the graphics card unless that is switched off, for a
+// machine whose driver draws it wrong and for the end-to-end tests, which read the
+// terminal's text out of the page and can only do so from the plain renderer.
+const GPU_TERMINAL = !process.env.SSH_WORKBENCH_DOM_TERMINAL && !process.argv.includes("--dom-terminal");
+
+/* ---------------------------------------------------------------- failures */
+
+// Something went wrong that nothing was written to handle. The sessions are worth
+// more than a tidy exit -- an error in one file listing should not hang up eight
+// terminals -- so the process carries on, the details go to a file that can be sent
+// with a bug report, and the person is told once rather than once per error.
+const FAILURE_LOG_LIMIT = 512 * 1024;
+const FAILURE_NOTICE_MILLISECONDS = 60_000;
+let lastFailureNotice = 0;
+
+function failureLogPath() {
+  try { return path.join(app.getPath("userData"), "crash.log"); } catch { return null; }
+}
+
+function logFailure(kind, error) {
+  const file = failureLogPath();
+  if (!file) return null;
+  try {
+    const detail = error?.stack || error?.message || String(error);
+    const entry = `${new Date().toISOString()} ${kind} (SSH Workbench ${app.getVersion()}, Electron ${process.versions.electron}, ${process.platform})\n${detail}\n\n`;
+    let size = 0;
+    try { size = fs.statSync(file).size; } catch { /* first entry */ }
+    // The newest entries are the ones worth having; an old log is started over
+    // rather than left to grow for ever.
+    if (size > FAILURE_LOG_LIMIT) fs.writeFileSync(file, entry, { mode: 0o600 });
+    else fs.appendFileSync(file, entry, { mode: 0o600 });
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+process.on("uncaughtException", (error) => {
+  const file = logFailure("uncaught exception in the main process", error);
+  if (!app.isReady() || Date.now() - lastFailureNotice < FAILURE_NOTICE_MILLISECONDS) return;
+  lastFailureNotice = Date.now();
+  dialog.showMessageBox({
+    type: "error",
+    title: "SSH Workbench hit an unexpected error",
+    message: "Something went wrong, and SSH Workbench is still running.",
+    detail: [
+      String(error?.message || error),
+      "",
+      "Open sessions have been left connected. If anything now behaves oddly, close the application and start it again.",
+      file ? `\nDetails were saved to:\n${file}` : "",
+    ].join("\n"),
+    buttons: ["OK"],
+    noLink: true,
+  }).catch(() => undefined);
+});
+process.on("unhandledRejection", (reason) => { logFailure("unhandled rejection in the main process", reason); });
+app.on("child-process-gone", (_event, details) => {
+  if (details?.reason && details.reason !== "clean-exit") {
+    logFailure(`${details.type || "child"} process ended`, `${details.reason}${details.name ? ` (${details.name})` : ""}, exit code ${details.exitCode}`);
+  }
+});
 
 let profiles;
 let vault;
@@ -132,8 +195,20 @@ function createSession(window) {
     // Asked at connection time, so the prompt appears on the window that started it.
     confirmHost: (request) => confirmHost(windowOf(session), request),
   });
-  session.manager.on("terminal-data", (data) => sendToOwner(session, "terminal:data", { id, data }));
-  session.manager.on("terminal-exit", () => sendToOwner(session, "terminal:exit", { id }));
+  // The shell's output is gathered into a few messages a frame instead of one per
+  // SSH packet, and the shell is held back while the window is behind on drawing it.
+  session.feed = new TerminalFeed({
+    send: (data) => sendToOwner(session, "terminal:data", { id, data }),
+    pause: () => session.manager.pauseTerminal(),
+    resume: () => session.manager.resumeTerminal(),
+  });
+  session.manager.on("terminal-data", (data) => session.feed.push(data));
+  session.manager.on("terminal-exit", () => {
+    // The notice that the shell ended comes after everything it printed.
+    session.feed.flush();
+    sendToOwner(session, "terminal:exit", { id });
+  });
+  session.manager.on("transfer-progress", (progress) => sendToOwner(session, "transfer:progress", { id, ...progress }));
   session.manager.on("browse-user", (state) => sendToOwner(session, "session:browse-user", { id, ...state }));
   session.manager.on("status", (status) => {
     if (!status.connected) resetSessionDragCache(session);
@@ -156,6 +231,7 @@ async function closeSession(id) {
   if (!session) return { ok: true };
   sessions.delete(session.id);
   session.manager.removeAllListeners();
+  session.feed.reset();
   for (const timer of session.cleanupTimers) clearTimeout(timer);
   session.cleanupTimers.clear();
   await session.manager.disconnect().catch(() => undefined);
@@ -202,6 +278,16 @@ function resetSessionDragCache(session) {
 }
 
 function registerIpc() {
+  // What closing this window would lose that only the page knows about, and whether
+  // it is to be asked about at all; see confirmWindowClose.
+  ipcMain.on("window:closing-state", (event, state) => {
+    let window;
+    try { window = windowFor(event); } catch { return; }
+    closingStates.set(window.id, {
+      unsaved: Math.max(0, Math.min(99, Number(state?.unsaved) || 0)),
+      confirm: state?.confirm !== false,
+    });
+  });
   handle("windows:create", async () => {
     await createWindow();
     return { ok: true };
@@ -254,7 +340,10 @@ function registerIpc() {
   });
   handle("profiles:delete", (_window, id) => profiles.delete(id));
   handle("profiles:security", () => profileSecurity());
-  handle("app:info", () => ({
+  handle("app:info", (window) => ({
+    gpuTerminal: GPU_TERMINAL,
+    // Said once, to the page that replaced one that stopped working.
+    notice: takeWindowNotice(window.id),
     version: app.getVersion(),
     electron: process.versions.electron,
     platform: process.platform,
@@ -372,8 +461,14 @@ function registerIpc() {
     return session.manager.upload(paths, remoteDirectory, validateDecisions(decisions, paths));
   });
   handle("files:start-drag", (window, id, items) => startRemoteDrag(window, id, items));
+  handle("files:cancel-transfers", (window, id) => requireSession(window, id).manager.cancelTransfers());
 
-  handle("terminal:start", (window, id, dimensions) => requireSession(window, id).manager.startTerminal(dimensions));
+  handle("terminal:start", (window, id, dimensions) => {
+    const session = requireSession(window, id);
+    // A fresh shell: nothing the last one printed is still owed to the window.
+    session.feed.reset();
+    return session.manager.startTerminal(dimensions);
+  });
 
   handle("dialog:private-key", async (window) => {
     const result = await dialog.showOpenDialog(window, {
@@ -440,6 +535,16 @@ function registerIpc() {
     return session.manager.writePastedImage(remoteDirectory, data, "png");
   });
   handle("clipboard:read", () => clipboard.readText().slice(0, MAX_CLIPBOARD_CHARACTERS));
+  // For a paste into the terminal, which has to know when the text was cut: half a
+  // command is not something to send to a shell. `length` is what the clipboard held.
+  handle("clipboard:read-for-paste", () => {
+    const text = clipboard.readText();
+    return {
+      text: text.slice(0, MAX_CLIPBOARD_CHARACTERS),
+      length: text.length,
+      truncated: text.length > MAX_CLIPBOARD_CHARACTERS,
+    };
+  });
   handle("clipboard:write", (_window, text) => {
     const wanted = String(text ?? "");
     clipboard.writeText(wanted.slice(0, MAX_CLIPBOARD_CHARACTERS));
@@ -465,6 +570,8 @@ function registerIpc() {
   ipcMain.on("terminal:input", (event, id, data) => ownSession(event, id)?.manager.terminalInput(data));
   ipcMain.on("terminal:binary", (event, id, data) => ownSession(event, id)?.manager.terminalBinary(data));
   ipcMain.on("terminal:resize", (event, id, columns, rows) => ownSession(event, id)?.manager.terminalResize(columns, rows));
+  // How much of the shell's output the window has drawn; see TerminalFeed.
+  ipcMain.on("terminal:ack", (event, id, count) => ownSession(event, id)?.feed.ack(count));
 }
 
 function remoteSelection(values) {
@@ -688,12 +795,160 @@ async function createWindow() {
   window.webContents.on("will-attach-webview", (event) => event.preventDefault());
   openWindows.add(window.id);
   const windowId = window.id;
+  window.on("close", (event) => confirmWindowClose(window, event));
   window.on("closed", () => {
     openWindows.delete(windowId);
+    windowNotices.delete(windowId);
+    closingStates.delete(windowId);
+    closingAllowed.delete(windowId);
     closeWindowSessions(windowId);
   });
+  watchWindow(window);
   await window.loadFile(path.join(__dirname, "src", "index.html"));
   return window;
+}
+
+/* ------------------------------------------------------- closing a window */
+
+// Closing a window ends every session in it, at once and for good: the shells, the
+// programs running in them, a transfer part way through, text typed into the editor
+// and not saved. One click on the wrong corner did all of that without a word. So a
+// window with something to lose asks first -- here rather than in the page, so the
+// question still appears when the page itself has stopped answering.
+//
+// A transfer or an unsaved edit is always asked about. A window that is merely
+// connected is asked about unless that has been switched off in Settings.
+const closingStates = new Map();
+const closingAllowed = new Set();
+const closingAsked = new Set();
+let quitRequested = false;
+
+function closingLosses(window) {
+  const state = closingStates.get(window.id) || { unsaved: 0, confirm: true };
+  const own = sessionsOfWindow(window.id);
+  const connected = own.filter((session) => session.manager.connected).length;
+  const transfers = own.filter((session) => session.manager.transferring).length;
+  const losses = [];
+  if (transfers) losses.push(transfers === 1 ? "A transfer is still running and will be stopped." : `${transfers} transfers are still running and will be stopped.`);
+  if (state.unsaved) losses.push(state.unsaved === 1 ? "A file open in the editor has unsaved changes." : `${state.unsaved} files open in the editor have unsaved changes.`);
+  if (connected && (state.confirm || losses.length)) {
+    losses.push(connected === 1
+      ? "The connected session will be closed, along with anything running in its terminal."
+      : `${connected} connected sessions will be closed, along with anything running in their terminals.`);
+  }
+  return losses;
+}
+
+function confirmWindowClose(window, event) {
+  if (closingAllowed.has(window.id)) return;
+  const losses = closingLosses(window);
+  if (!losses.length) return;
+  event.preventDefault();
+  if (closingAsked.has(window.id)) return;
+  closingAsked.add(window.id);
+  const quitting = quitRequested;
+  quitRequested = false;
+  dialog.showMessageBox(window, {
+    type: "warning",
+    title: "Close this window?",
+    message: "Close this window?",
+    detail: losses.join("\n"),
+    buttons: ["Cancel", "Close window"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  }).then((result) => {
+    closingAsked.delete(window.id);
+    if (result.response !== 1 || window.isDestroyed()) return;
+    closingAllowed.add(window.id);
+    window.close();
+    if (quitting) app.quit();
+  }).catch(() => closingAsked.delete(window.id));
+}
+
+/* ------------------------------------------------- a window that stops working */
+
+// The page of a window can die on its own -- out of memory, a graphics driver
+// fault, a crash in Chromium -- and what is left is a blank rectangle with live SSH
+// connections behind it that nothing can reach any more. The connections belong to
+// tabs that no longer exist, so they are closed, and the window is loaded again
+// with a line saying what happened. A window that dies again straight away is not
+// reloaded a second time: that would be a loop, and it is closed with an explanation
+// instead.
+const RELOAD_LOOP_MILLISECONDS = 15_000;
+const windowNotices = new Map();
+const lastRecovery = new Map();
+
+function takeWindowNotice(windowId) {
+  const notice = windowNotices.get(windowId) || null;
+  windowNotices.delete(windowId);
+  return notice;
+}
+
+async function recoverWindow(window, why) {
+  if (window.isDestroyed()) return;
+  const windowId = window.id;
+  const lost = sessionsOfWindow(windowId).length;
+  await closeWindowSessions(windowId);
+  if (window.isDestroyed()) return;
+  const again = Date.now() - (lastRecovery.get(windowId) || 0) < RELOAD_LOOP_MILLISECONDS;
+  lastRecovery.set(windowId, Date.now());
+  if (again) {
+    lastRecovery.delete(windowId);
+    const file = failureLogPath();
+    await dialog.showMessageBox({
+      type: "error",
+      title: "A window stopped working",
+      message: "This window stopped working twice in a row, so it has been closed.",
+      detail: [`Reason: ${why}.`, file ? `Details were saved to:\n${file}` : "", "Other windows are not affected."].filter(Boolean).join("\n\n"),
+      buttons: ["OK"],
+      noLink: true,
+    }).catch(() => undefined);
+    if (!window.isDestroyed()) window.destroy();
+    return;
+  }
+  const sessionsLost = lost
+    ? ` ${lost === 1 ? "Its session was" : `Its ${lost} sessions were`} closed; connect again to carry on.`
+    : "";
+  windowNotices.set(windowId, `This window stopped working and was reloaded.${sessionsLost}`);
+  window.loadFile(path.join(__dirname, "src", "index.html")).catch(() => undefined);
+}
+
+function watchWindow(window) {
+  window.webContents.on("render-process-gone", (_event, details) => {
+    if (details?.reason === "clean-exit") return;
+    const why = `the page process ended (${details?.reason || "unknown"}, exit code ${details?.exitCode})`;
+    logFailure("window stopped working", why);
+    recoverWindow(window, why).catch(() => undefined);
+  });
+  // A page that has stopped answering may only be busy, so this one is a question.
+  let asking = null;
+  window.on("unresponsive", async () => {
+    if (asking || window.isDestroyed()) return;
+    asking = new AbortController();
+    const { signal } = asking;
+    try {
+      const result = await dialog.showMessageBox(window, {
+        type: "warning",
+        title: "This window is not responding",
+        message: "This window has stopped responding.",
+        detail: "Waiting may be enough if it is busy. Reloading it closes the sessions in this window; other windows are not affected.",
+        buttons: ["Wait", "Reload window"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+        signal,
+      });
+      if (!signal.aborted && result.response === 1) {
+        logFailure("window stopped working", "the page stopped responding and was reloaded");
+        await recoverWindow(window, "the page stopped responding");
+      }
+    } catch { /* the window went away while the question was open */ } finally {
+      asking = null;
+    }
+  });
+  // It came back on its own: the question no longer needs an answer.
+  window.on("responsive", () => asking?.abort());
 }
 
 async function shutdown() {
@@ -945,7 +1200,11 @@ if (!app.requestSingleInstanceLock({
   });
 }
 
-app.on("before-quit", () => { shutdown().catch(() => undefined); });
+// Quitting closes each window in turn, and a window with something to lose asks
+// first. The sessions are only torn down here once no window is holding that
+// question open: before-quit is raised before the windows are asked.
+app.on("before-quit", () => { quitRequested = true; });
+app.on("will-quit", () => { shutdown().catch(() => undefined); });
 
 app.on("window-all-closed", async () => {
   await shutdown();

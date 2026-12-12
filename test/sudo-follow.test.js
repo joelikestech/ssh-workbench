@@ -227,6 +227,44 @@ test("a refused password is reported as rejected, and is sent only once", async 
   assert.equal(client.written.filter((chunk) => chunk.toString() === "wrong\n").length, 1);
 });
 
+// sudo-rs, the sudo of Ubuntu 25.10 and later, words all three answers differently.
+// These are its own lines, copied from a host running it.
+test("sudo-rs asking for a password is recognised, and the password is then sent", async () => {
+  const client = scriptedClient((stream, command) => {
+    if (command.includes("sudo -n")) {
+      stream.stderr.emit("data", Buffer.from("sudo: interactive authentication is required\n"));
+      return stream.emit("close");
+    }
+    stream.stderr.emit("data", Buffer.from("[sudo: SSH-WORKBENCH-SUDO-PASSWORD:] Password: \n"));
+    setTimeout(() => stream.stderr.emit("data", Buffer.from("SSH-WORKBENCH-SUDO-READY root\n")), 20);
+  });
+  const { user, transport } = await openSudoSftp(client, 0, "hunter2");
+  transport.close();
+  assert.equal(user, "root");
+  assert.ok(client.written.some((chunk) => chunk.toString() === "hunter2\n"), "the password was written");
+});
+
+test("sudo-rs with no password to offer asks for one rather than failing", async () => {
+  const client = scriptedClient((stream) => {
+    stream.stderr.emit("data", Buffer.from("sudo: interactive authentication is required\n"));
+    stream.emit("close");
+  });
+  await assert.rejects(openSudoSftp(client, 0), (error) => error.sudoPasswordNeeded === true && !error.rejected);
+});
+
+test("a password sudo-rs refused is reported as rejected, and is sent only once", async () => {
+  const client = scriptedClient((stream, command) => {
+    if (command.includes("sudo -n")) {
+      stream.stderr.emit("data", Buffer.from("sudo: interactive authentication is required\n"));
+      return stream.emit("close");
+    }
+    stream.stderr.emit("data", Buffer.from("[sudo: SSH-WORKBENCH-SUDO-PASSWORD:] Password: \n"));
+    setTimeout(() => stream.stderr.emit("data", Buffer.from("sudo: Authentication failed, try again.\n")), 20);
+  });
+  await assert.rejects(openSudoSftp(client, 0, "wrong"), (error) => error.rejected === true);
+  assert.equal(client.written.filter((chunk) => chunk.toString() === "wrong\n").length, 1);
+});
+
 test("a password sudo refused is not offered again at the next switch to root", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ssh-workbench-refused-"));
   const server = await startTestServer({ root, username: "tester", password: "login-pw" });

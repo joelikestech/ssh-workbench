@@ -15,6 +15,10 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
+
+// These tests read the terminal's text out of the page, which only the plain
+// renderer puts there; the application draws on the graphics card otherwise.
+process.env.SSH_WORKBENCH_DOM_TERMINAL = "1";
 const { startTestServer } = require("../helpers/ssh-test-server.js");
 const { utils } = require("ssh2");
 
@@ -656,14 +660,33 @@ async function main() {
   assert.equal(ctrlVCount, 1, "Ctrl+V must paste once, not once per handler");
   console.log("• Ctrl+V pastes exactly once");
 
-  await setClipboard("untouched");
-  await dragAcrossFirstLine(0);
-  for (const type of ["rawKeyDown", "keyUp"]) {
-    await session.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-  }
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.match(await clipboard(), /test/, "Enter copies a mouse selection, as the Windows console does");
-  console.log("• Enter finishes a mouse selection by copying it");
+  // Enter after a mouse selection: an ordinary Enter unless the Windows-console
+  // habit has been switched on in Settings, and then it copies.
+  const enterAfterSelection = async () => {
+    await setClipboard("untouched");
+    await dragAcrossFirstLine(0);
+    for (const type of ["rawKeyDown", "keyUp"]) {
+      await session.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return clipboard();
+  };
+  const setInSettings = async (name, checked) => {
+    await evaluate(session, `document.getElementById("terminal-settings").click(); return true;`);
+    await waitFor(session, `Boolean(document.querySelector('#modal [data-setting="${name}"]'))`, "the settings dialog");
+    await evaluate(session, `
+      const box = document.querySelector('#modal [data-setting="${name}"]');
+      if (box.checked !== ${checked}) box.click();
+      document.querySelector("#modal .modal-footer button.primary").click();
+      return true;
+    `);
+    await waitFor(session, `document.getElementById("modal-backdrop").classList.contains("hidden")`, "the settings dialog to close");
+  };
+  assert.equal(await enterAfterSelection(), "untouched", "by default Enter is Enter, and copies nothing");
+  await setInSettings("enterCopiesSelection", true);
+  assert.match(await enterAfterSelection(), /test/, "switched on, Enter copies a mouse selection, as the Windows console does");
+  await setInSettings("enterCopiesSelection", false);
+  console.log("• Enter is Enter by default, and copies a mouse selection once that is switched on in Settings");
 
   await setClipboard("PASTE-MARK-SHIFTINS");
   for (const type of ["rawKeyDown", "keyUp"]) {
@@ -899,7 +922,9 @@ async function main() {
     const deadline = Date.now() + 15000;
     let seen = "";
     while (Date.now() < deadline) {
-      seen = fs.readFileSync(target, "utf8");
+      // Replacing a file on a host without posix-rename moves the old one aside
+      // before the new one takes the name, so for a moment the name holds nothing.
+      try { seen = fs.readFileSync(target, "utf8"); } catch { seen = ""; }
       if (seen === expected) return;
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
@@ -1407,8 +1432,33 @@ async function main() {
     "reconnecting reuses the same tab");
   console.log("• Reconnect revives the same tab without adding another");
 
+  // Closing a connected tab asks first, and Cancel -- which has the focus -- keeps it.
+  const closeQuestion = `Boolean([...document.querySelectorAll("#modal .modal-page:not([hidden]) .modal-footer button")].find((button) => button.textContent === "Close session"))`;
+  const answerClose = async (label) => {
+    await waitFor(session, closeQuestion, "the question about closing a connected session");
+    await evaluate(session, `[...document.querySelectorAll("#modal .modal-page:not([hidden]) .modal-footer button")].find((button) => button.textContent === ${JSON.stringify(label)}).click(); return true;`);
+    await waitFor(session, `!(${closeQuestion})`, "the question to close");
+  };
+  // Disconnect asks the same question when the tab is connected, and none when the
+  // connection has already gone: there is nothing left to lose.
+  const disconnectAnswering = async () => {
+    await evaluate(session, `document.getElementById("disconnect").click(); return true;`);
+    for (let waited = 0; waited < 1500; waited += 100) {
+      if (await evaluate(session, `return ${closeQuestion};`)) return answerClose("Close session");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return undefined;
+  };
+  await evaluate(session, `document.querySelectorAll("#tabstrip .tab")[0].querySelector(".tab-close").click(); return true;`);
+  await waitFor(session, closeQuestion, "the question about closing a connected session");
+  assert.equal(await evaluate(session, `return document.activeElement.textContent;`), "Cancel", "Cancel is where the focus starts");
+  await answerClose("Cancel");
+  assert.equal(await evaluate(session, `return document.querySelectorAll("#tabstrip .tab").length;`), 2, "Cancel keeps the tab");
+  console.log("• closing a connected tab asks first, and Cancel keeps it");
+
   // Closing one tab leaves the other running.
   await evaluate(session, `document.querySelectorAll("#tabstrip .tab")[0].querySelector(".tab-close").click(); return true;`);
+  await answerClose("Close session");
   await waitFor(session, `document.querySelectorAll("#tabstrip .tab").length === 1`, "one tab after closing");
   await waitFor(session, `document.querySelectorAll("#terminals > div").length === 1`, "one terminal after closing");
   assert.equal(await evaluate(session, `return document.getElementById("workspace").classList.contains("hidden");`), false,
@@ -1416,7 +1466,7 @@ async function main() {
   console.log("• closing a tab keeps the remaining session");
 
   // Closing the last tab returns to the connect view.
-  await evaluate(session, `document.getElementById("disconnect").click(); return true;`);
+  await disconnectAnswering();
   await waitFor(session, `!document.getElementById("connect-view").classList.contains("hidden")`,
     "the connect view after the last session closes");
   assert.equal(await evaluate(session, `return document.querySelectorAll("#tabstrip .tab").length;`), 0);
@@ -1582,11 +1632,8 @@ async function main() {
     "the session the saved credential opened");
   console.log("• Connect is what asks, and the right master password opens the session");
 
-  await evaluate(session, `
-    document.getElementById("disconnect").click();
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    return true;
-  `);
+  await disconnectAnswering();
+  await new Promise((resolve) => setTimeout(resolve, 600));
   await waitFor(session, `!document.getElementById("connect-view").classList.contains("hidden")`,
     "the connect view after closing that session");
 
@@ -1716,11 +1763,8 @@ async function main() {
     beforeDouble + 1, "pressing Enter twice opens one session, not two");
   console.log("• pressing Enter twice opens one session");
 
-  await evaluate(session, `
-    document.getElementById("disconnect").click();
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    return true;
-  `);
+  await disconnectAnswering();
+  await new Promise((resolve) => setTimeout(resolve, 600));
   await waitFor(session, `document.querySelectorAll("#tabstrip .tab").length === ${beforeDouble}`,
     "that session to close again");
 

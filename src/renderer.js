@@ -1,8 +1,10 @@
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
-import { cleanCopy, cleanPaste } from "../lib/terminal-copy.js";
+import { cleanCopy, cleanPaste, parseClipboardRequest } from "../lib/terminal-copy.js";
+import { SETTINGS_KEY, normalizeSettings, parseSettings } from "../lib/settings.js";
 import { pathEntry, pathForClipboard } from "../lib/path-entry.js";
 import {
   credentialsBoxChecked, credentialsControlEnabled, credentialsUnreadable, afterSave, fillSavedSecrets,
@@ -33,6 +35,8 @@ const workbench = {
   maxSessions: 8,
   // Replaced by what the main process actually enforces, once it has been asked.
   clipboardLimit: 200_000,
+  // Whether terminals are drawn on the graphics card; the main process says.
+  gpuTerminal: false,
 };
 
 // How far, in pixels, a middle press has to move before it is a drag rather than a
@@ -94,11 +98,48 @@ function setMessage(session, text, tone = "") {
 
 function renderMessage(session) {
   const node = $("file-message");
-  node.textContent = session.message.text;
+  // A transfer in progress owns the status line until it ends: how far it has got
+  // is the one thing worth reading while it runs, and its own outcome replaces it.
+  const transfer = session.transfer;
+  const text = transfer ? transferText(transfer) : session.message.text;
+  node.textContent = text;
   // The status bar is one line; the full text stays reachable on hover.
-  node.title = session.message.text;
-  node.className = session.message.tone === "error" ? "status-error" : session.message.tone === "ok" ? "status-ok" : "";
+  node.title = text;
+  node.className = transfer ? "" : session.message.tone === "error" ? "status-error" : session.message.tone === "ok" ? "status-ok" : "";
+  const cancel = $("cancel-transfer");
+  cancel.classList.toggle("hidden", !transfer);
+  cancel.disabled = Boolean(transfer?.cancelling);
 }
+
+function transferText(transfer) {
+  if (transfer.cancelling) return `Cancelling the ${transfer.kind}…`;
+  const verb = transfer.kind === "upload" ? "Uploading" : "Downloading";
+  const parts = [`${verb} ${transfer.name || "…"}`];
+  if (transfer.fileSize > 0) {
+    const percent = Math.min(100, Math.floor((transfer.fileBytes / transfer.fileSize) * 100));
+    parts.push(`${formatSize(transfer.fileBytes)} of ${formatSize(transfer.fileSize)} (${percent}%)`);
+  }
+  if (transfer.files > 0) {
+    parts.push(`${transfer.files} file${transfer.files === 1 ? "" : "s"} done, ${formatSize(transfer.bytes)} in all`);
+  }
+  return parts.join(" · ");
+}
+
+api.files.onTransferProgress((progress) => {
+  const session = workbench.sessions.get(progress?.id);
+  if (!session) return;
+  if (progress.done) session.transfer = null;
+  else session.transfer = { ...progress, cancelling: Boolean(session.transfer?.cancelling) };
+  if (session === active()) renderMessage(session);
+});
+
+$("cancel-transfer").onclick = async () => {
+  const session = active();
+  if (!session?.transfer) return;
+  session.transfer.cancelling = true;
+  renderMessage(session);
+  await api.files.cancelTransfers(session.id).catch(() => undefined);
+};
 
 function fileStatus(text, error = false, ok = false) {
   const session = active();
@@ -114,12 +155,115 @@ function copyToClipboard(text) {
   return api.clipboard.write(text).catch(() => navigator.clipboard?.writeText(text).catch(() => undefined));
 }
 
+// `{ text, length, truncated }`: the clipboard's text as far as the channel carries
+// it, how long it really was, and whether it had to be cut.
 async function readClipboard() {
   try {
-    return await api.clipboard.read();
+    return await api.clipboard.readForPaste();
   } catch {
-    try { return await navigator.clipboard.readText(); } catch { return ""; }
+    try {
+      const text = await navigator.clipboard.readText();
+      return { text, length: text.length, truncated: false };
+    } catch {
+      return { text: "", length: 0, truncated: false };
+    }
   }
+}
+
+/* ---------------------------------------------------------------- settings */
+
+// How the terminal behaves where that is a matter of habit: see lib/settings.js for
+// what each one means. They are kept on this computer and shared by every window;
+// a change made in one window reaches the others through the storage event.
+let settings = loadSettings();
+
+function loadSettings() {
+  try {
+    return parseSettings(localStorage.getItem(SETTINGS_KEY));
+  } catch {
+    return parseSettings(null);
+  }
+}
+
+function changeSettings(changes) {
+  settings = normalizeSettings({ ...settings, ...changes });
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* storage unavailable; kept for this window */ }
+  reportClosingState();
+}
+
+addEventListener("storage", (event) => {
+  if (event.key === SETTINGS_KEY || event.key === null) {
+    settings = loadSettings();
+    reportClosingState();
+  }
+});
+
+/* ------------------------------------------------------------------ closing */
+
+// Closing a tab ends its session at once and for good: the shell and whatever is
+// running in it, a transfer part way through, text in the editor not yet saved. So
+// it asks first when there is something to lose. A transfer or an unsaved edit is
+// always asked about; a tab that is merely connected is asked about unless that has
+// been switched off in Settings. Closing the whole window is asked about by the main
+// process, which is told here what only this page knows.
+const openEditors = new Set();
+let reportedClosingState = "";
+
+function unsavedEditors(session = null) {
+  return [...openEditors].filter((editor) => (!session || editor.session === session) && editor.dirty()).length;
+}
+
+function reportClosingState() {
+  const state = { unsaved: unsavedEditors(), confirm: settings.confirmClose };
+  const text = JSON.stringify(state);
+  if (text === reportedClosingState) return;
+  reportedClosingState = text;
+  try { api.windows.closingState(state); } catch { /* not available outside the application */ }
+}
+
+function closingLosses(session) {
+  const losses = [];
+  if (session.transfer) losses.push("A transfer is still running and will be stopped.");
+  if (unsavedEditors(session)) losses.push("A file open in the editor has unsaved changes.");
+  if (session.connected && (settings.confirmClose || losses.length)) {
+    losses.push("The session will be disconnected, along with anything running in its terminal.");
+  }
+  return losses;
+}
+
+// What the tab's ×, Ctrl+Shift+W and Disconnect all do. Cancel has the focus, so a
+// stray Enter keeps the session.
+async function requestCloseSession(id) {
+  const session = workbench.sessions.get(id);
+  if (!session) return;
+  const losses = closingLosses(session);
+  const close = async () => {
+    if (session.connected) await api.sessions.disconnect(session.id).catch(() => undefined);
+    await closeSession(session.id);
+  };
+  if (!losses.length) return close();
+  if (session.closing) return undefined;
+  session.closing = true;
+  const body = document.createElement("div");
+  for (const loss of losses) {
+    const line = document.createElement("p");
+    line.textContent = loss;
+    body.append(line);
+  }
+  const note = document.createElement("span");
+  note.className = "modal-note";
+  note.textContent = settings.confirmClose ? "Asking about a tab that is only connected can be switched off in ⚙ Settings." : "";
+  let page = null;
+  page = showModal(`Close ${session.label || "this session"}?`, body, [
+    { label: "Cancel", run: () => closeModal(page) },
+    { label: "Close session", danger: true, run: async () => {
+      // Everything open over this tab goes with it, the editor included.
+      closeModal();
+      while (modalPages.length) closeModal();
+      await close();
+    } },
+  ], () => { session.closing = false; }, { note, onShow: (element) => element.querySelector(".modal-footer button:not(.danger)")?.focus() });
+  return undefined;
 }
 
 /* ---------------------------------------------------------------- sessions */
@@ -138,6 +282,7 @@ function publicConnection(config) {
     authType: config.authType,
     keyPath: config.keyPath,
     protocol: config.protocol,
+    followSudo: config.followSudo !== false,
     jump: {
       enabled: config.jump.enabled,
       host: config.jump.host,
@@ -188,6 +333,7 @@ function newSession(id, connection, config, startPath, profileId = null) {
     // A sudo password prompt raised while this tab was in the background, waiting
     // for the tab to be shown rather than being answered "no" on the user's behalf.
     pendingFollow: null,
+    transfer: null,
     followAsking: false,
     disposeWindowListeners: null,
   };
@@ -235,7 +381,13 @@ function pasteText(session, text) {
 // into whatever folder the pane happens to show. The paste keys still send an image
 // to the folder; they are pressed on purpose.
 function pasteFromClipboard(session, { textOnly = false } = {}) {
-  readClipboard().then((text) => {
+  readClipboard().then(({ text, length, truncated }) => {
+    // Part of a clipboard is not what was asked for, and the cut could fall in the
+    // middle of a command. Nothing is sent, and the reason is given.
+    if (truncated) {
+      setMessage(session, `Nothing was pasted: the clipboard holds ${length.toLocaleString()} characters, and at most ${workbench.clipboardLimit.toLocaleString()} can be pasted at once. Pasting only the start could run half a command.`, "error");
+      return;
+    }
     if (text) {
       pasteText(session, text);
       return;
@@ -263,6 +415,86 @@ async function pasteClipboardImage(session) {
   }
 }
 
+// The terminal draws its text on the graphics card where it can, which is several
+// times faster than building it out of page elements and is what keeps a flood of
+// output from stalling the window. It is an improvement, never a requirement: a
+// machine with no usable graphics, or a driver that loses the context later, is
+// left with the plain renderer, which draws the same thing more slowly.
+let webglAvailable = null;
+
+// Asked once, before the addon is loaded: on a machine with no WebGL 2 the addon
+// fails half way through setting itself up and leaves a stray layer behind.
+function canDrawOnGpu() {
+  if (webglAvailable === null) {
+    try {
+      webglAvailable = Boolean(document.createElement("canvas").getContext("webgl2"));
+    } catch {
+      webglAvailable = false;
+    }
+  }
+  return webglAvailable;
+}
+
+// The WebGL renderer draws each glyph on a canvas first, and asks for its font as
+// style, weight, size and family joined by spaces. With no style set that string
+// begins with a space, and Chromium now refuses a canvas font written that way --
+// silently, leaving the canvas on its default 10px sans-serif, so every character
+// comes out small and proportional in a cell sized for the real font. Trimming the
+// string before it is set is all it takes, and is harmless everywhere else.
+let canvasFontsAccepted = false;
+
+function acceptCanvasFonts() {
+  if (canvasFontsAccepted) return;
+  canvasFontsAccepted = true;
+  for (const context of [globalThis.CanvasRenderingContext2D, globalThis.OffscreenCanvasRenderingContext2D]) {
+    const property = context && Object.getOwnPropertyDescriptor(context.prototype, "font");
+    if (!property?.set || !property.configurable) continue;
+    Object.defineProperty(context.prototype, "font", {
+      ...property,
+      set(value) { property.set.call(this, typeof value === "string" ? value.trim() : value); },
+    });
+  }
+}
+
+function drawOnGpu(terminal) {
+  if (!workbench.gpuTerminal || !canDrawOnGpu()) return;
+  acceptCanvasFonts();
+  const addon = new WebglAddon();
+  try {
+    addon.onContextLoss(() => {
+      try { addon.dispose(); } catch { /* already gone */ }
+    });
+    terminal.loadAddon(addon);
+  } catch {
+    // It could not start after all; the plain renderer stays.
+    try { addon.dispose(); } catch { /* nothing was set up */ }
+  }
+}
+
+// A program on the host -- tmux, vim, anything that prints the right escape sequence
+// -- can ask to put text on this computer's clipboard. That is how copying inside
+// tmux or vim reaches the local clipboard over SSH, and it is also something any
+// output can do, `cat` of a file included, so it happens only when it has been
+// switched on, and says so each time. Being asked what the clipboard holds is never
+// answered, whatever the setting: a clipboard can be holding a password.
+function remoteClipboard(session, data) {
+  const request = parseClipboardRequest(data, workbench.clipboardLimit);
+  if (!request || request.kind !== "write") return;
+  if (!settings.remoteClipboard) {
+    // Said once per tab, so someone wondering why a tmux copy did nothing finds out,
+    // without a line for every yank.
+    if (!session.clipboardRefused) {
+      session.clipboardRefused = true;
+      setMessage(session, "A program on the host tried to copy to your clipboard, which is switched off. ⚙ Settings turns it on, for copying from tmux or vim over SSH.");
+    }
+    return;
+  }
+  const { text } = request;
+  copyToClipboard(text).then(() => {
+    setMessage(session, `A program on the host copied ${text.length.toLocaleString()} character${text.length === 1 ? "" : "s"} to your clipboard.`, "ok");
+  });
+}
+
 function createTerminal(session) {
   const host = document.createElement("div");
   host.className = "terminal hidden";
@@ -275,6 +507,12 @@ function createTerminal(session) {
   // leaves the cursor one cell away from where the shell thinks it is.
   terminal.loadAddon(new Unicode11Addon());
   terminal.unicode.activeVersion = "11";
+  // OSC 52: a program on the host asking for the clipboard. Always consumed here, so
+  // it is never printed and never handled anywhere else.
+  terminal.parser.registerOscHandler(52, (data) => {
+    remoteClipboard(session, data);
+    return true;
+  });
   terminal.onData((data) => api.terminal.input(session.id, data));
   // Mouse reports in the classic ESC [ M encoding arrive as raw bytes on a
   // separate channel; without this a program that grabs the mouse receives
@@ -527,7 +765,9 @@ function terminalKeys(session, event) {
   }
   // Enter copies and clears a mouse selection instead of reaching the shell,
   // which is how the Windows console finishes a QuickEdit selection.
-  if (key === "Enter" && !control && !event.altKey && session.mouseSelection) {
+  // It is a habit, so it is a setting: without it Enter is always Enter, and a command
+  // typed before something was selected runs at the first press rather than the second.
+  if (key === "Enter" && !control && !event.altKey && session.mouseSelection && settings.enterCopiesSelection) {
     if (copySelection(session)) return false;
   }
   // Typing anything else ends the console-style pending selection.
@@ -587,7 +827,7 @@ function renderTabs() {
     close.textContent = "×";
     close.title = "Close this session";
     close.setAttribute("aria-label", `Close ${label}`);
-    close.onclick = () => closeSession(id);
+    close.onclick = () => requestCloseSession(id);
     tab.append(dot, name, ...(ordinal ? [badge] : []), close);
     strip.append(tab);
   }
@@ -627,6 +867,7 @@ async function activate(id) {
   if (!session.opened) {
     session.terminal.open(session.host);
     session.opened = true;
+    drawOnGpu(session.terminal);
     await nextFrame();
     if (workbench.activeId !== id) return;
   }
@@ -802,8 +1043,17 @@ async function askToFollow(session) {
   }
 }
 
+// Each piece is acknowledged once the terminal has actually taken it in, not when
+// it arrives: that count is what lets the main process hold the remote shell back
+// while this window is behind, instead of queueing output without limit.
 api.terminal.onData((payload) => {
-  workbench.sessions.get(payload?.id)?.terminal?.write(payload.data);
+  const data = String(payload?.data ?? "");
+  const terminal = workbench.sessions.get(payload?.id)?.terminal;
+  if (!terminal) {
+    api.terminal.ack(payload?.id, data.length);
+    return;
+  }
+  terminal.write(data, () => api.terminal.ack(payload.id, data.length));
 });
 api.terminal.onExit((payload) => {
   workbench.sessions.get(payload?.id)?.terminal?.write("\r\n\x1b[33m[remote shell closed]\x1b[0m\r\n");
@@ -840,6 +1090,7 @@ function connectionFromForm() {
     keyPath: $("key-path").value,
     passphrase: $("passphrase").value,
     protocol: $("protocol").value,
+    followSudo: $("follow-sudo").checked,
     jump: {
       enabled: $("jump-enabled").checked,
       host: $("jump-host").value.trim(),
@@ -862,6 +1113,8 @@ function applyConnection(connection, startPath = "~") {
   $("key-path").value = connection.keyPath || "";
   $("passphrase").value = connection.passphrase || "";
   $("protocol").value = connection.protocol || "sftp-scp";
+  // On unless a connection says otherwise, including one saved before it was a choice.
+  $("follow-sudo").checked = connection.followSudo !== false;
   $("jump-enabled").checked = Boolean(connection.jump?.enabled);
   $("jump-host").value = connection.jump?.host || "";
   $("jump-port").value = connection.jump?.port || 22;
@@ -1066,6 +1319,9 @@ async function showVersion() {
     const info = await api.app.info();
     workbench.version = info.version;
     workbench.clipboardLimit = info.clipboardLimit || workbench.clipboardLimit;
+    workbench.gpuTerminal = Boolean(info.gpuTerminal);
+    // Only ever set for a page that replaced one that stopped working.
+    if (info.notice) connectMessage(info.notice);
     document.title = `SSH Workbench ${info.version}`;
     const detail = `SSH Workbench ${info.version} · Electron ${info.electron} · ${info.platform}`;
     for (const label of document.querySelectorAll(".app-version")) {
@@ -1075,6 +1331,7 @@ async function showVersion() {
   } catch { /* the label simply stays empty, and the title keeps what it was given */ }
 }
 showVersion();
+reportClosingState();
 
 async function initializeProfiles() {
   try {
@@ -1554,8 +1811,7 @@ $("reconnect").onclick = async () => {
 $("disconnect").addEventListener("click", async () => {
   const session = active();
   if (!session) return;
-  if (session.connected) await api.sessions.disconnect(session.id).catch(() => undefined);
-  await closeSession(session.id);
+  await requestCloseSession(session.id);
 });
 
 /* --------------------------------------------------------------- file pane */
@@ -1568,13 +1824,12 @@ function updateConnectionControls(session) {
     ? `${sessionLabel(session.connection)}${session.connection.jump ? ` via ${sessionLabel(session.connection.jump)}` : ""}${scpMode}${browseAs}${online ? "" : " — disconnected"}`
     : "";
   $("reconnect").classList.toggle("hidden", !session || online);
-  for (const id of ["up", "home", "refresh", "search", "clear-search", "search-scope", "upload-files",
+  for (const id of ["up", "home", "refresh", "search", "search-scope", "upload-files",
     "upload-folder", "new-folder", "select-all", "restart-terminal", "path-input"]) {
     $(id).disabled = !online;
   }
   if (online) {
     $("up").disabled = !session.parent;
-    $("clear-search").disabled = !session.searchText.trim();
   }
 }
 
@@ -1596,7 +1851,6 @@ function clearSearch(session) {
   session.searchMode = false;
   if (session === active()) {
     $("search").value = "";
-    $("clear-search").disabled = true;
   }
 }
 
@@ -1627,6 +1881,8 @@ async function loadDirectory(session, directory) {
     // silence either: it means the far end sent something it should not have.
     if (result.rejected) {
       setMessage(session, `${result.rejected} ${result.rejected === 1 ? "item was" : "items were"} hidden: the host gave ${result.rejected === 1 ? "a name" : "names"} that cannot be used.`, "error");
+    } else if (result.cleaned) {
+      setMessage(session, `Removed ${result.cleaned} unfinished ${result.cleaned === 1 ? "copy" : "copies"} left here by an interrupted upload.`, "ok");
     } else {
       setMessage(session, "Ready");
     }
@@ -2264,7 +2520,10 @@ function showEditor(session, item, file) {
   let question = null;
   let page = null;
   const dirty = () => textarea.value !== state.saved;
+  const editor = { session, dirty };
+  openEditors.add(editor);
   const sync = () => {
+    reportClosingState();
     const parts = [];
     if (state.eol === "\r\n") parts.push("CRLF line endings, kept on save");
     if (dirty()) parts.push("Unsaved changes");
@@ -2382,7 +2641,7 @@ function showEditor(session, item, file) {
     { label: "Download", run: () => downloadItems(session, [item]) },
     { label: "Close", run: requestClose },
     { label: "Save", primary: true, run: () => save() },
-  ], null, {
+  ], () => { openEditors.delete(editor); reportClosingState(); }, {
     note,
     backdropCloses: false,
     onShow: () => textarea.focus(),
@@ -2656,6 +2915,14 @@ function uploadSummary(report, target) {
   return [`Uploaded ${count} item${count === 1 ? "" : "s"} into ${target}.`, ...extra].join(" ");
 }
 
+// An upload that was cancelled has still delivered the files it finished, so the
+// folder is read again before saying so. Any other failure is reported as it is.
+async function uploadFailed(session, error) {
+  const message = cleanError(error);
+  if (/^Upload cancelled/.test(message)) await refreshView(session).catch(() => undefined);
+  setMessage(session, message, "error");
+}
+
 async function downloadItems(session, items = selectedItems(session)) {
   if (!items.length) return;
   try {
@@ -2680,18 +2947,20 @@ $("home").onclick = withSession((session) => openDirectory(session, session.home
 $("refresh").onclick = withSession((session) => showRefreshing(refreshView(session)));
 $("up").onclick = withSession((session) => { if (session.parent) openDirectory(session, session.parent); });
 $("search").oninput = withSession((session) => {
+  const before = session.searchText;
   session.searchText = $("search").value;
-  $("clear-search").disabled = !session.searchText.trim();
   session.searchTimer = clearTimeout(session.searchTimer);
+  // Emptied -- by the × the box draws inside itself, or by deleting the text -- the
+  // search is over at once: results on show give way to the folder, as with Esc.
+  if (!session.searchText) {
+    if (session.searchMode || before) openDirectory(session, session.cwd);
+    return;
+  }
   session.searchTimer = setTimeout(() => runSearch(session), 300);
 });
 $("search").onkeydown = withSession((session, event) => {
   if (event.key === "Enter") { event.preventDefault(); session.searchText = $("search").value; runSearch(session); }
   if (event.key === "Escape") openDirectory(session, session.cwd);
-});
-$("clear-search").onclick = withSession((session) => {
-  openDirectory(session, session.cwd);
-  $("search").focus();
 });
 $("search-scope").onchange = withSession((session) => {
   session.searchScope = $("search-scope").value;
@@ -2746,7 +3015,7 @@ $("upload-files").onclick = withSession(async (session) => {
     if (report.canceled === "choice") return;
     await refreshView(session);
     setMessage(session, uploadSummary(report, target), report.canceled ? "" : "ok");
-  } catch (error) { setMessage(session, cleanError(error), "error"); }
+  } catch (error) { await uploadFailed(session, error); }
 });
 $("upload-folder").onclick = withSession(async (session) => {
   const target = session.cwd;
@@ -2755,7 +3024,7 @@ $("upload-folder").onclick = withSession(async (session) => {
     if (report.canceled === "choice") return;
     await refreshView(session);
     setMessage(session, uploadSummary(report, target), report.canceled ? "" : "ok");
-  } catch (error) { setMessage(session, cleanError(error), "error"); }
+  } catch (error) { await uploadFailed(session, error); }
 });
 
 /* ------------------------------------------------------- inbound drag-drop */
@@ -2805,7 +3074,7 @@ $("files-pane").addEventListener("drop", async (event) => {
     await refreshView(session);
     setMessage(session, uploadSummary(report, target), report.canceled ? "" : "ok");
   } catch (error) {
-    setMessage(session, cleanError(error), "error");
+    await uploadFailed(session, error);
   } finally {
     dropsInFlight -= 1;
   }
@@ -2876,7 +3145,7 @@ const HELP_SECTIONS = [
     ["Middle-drag", "Drag with the scroll wheel held down: select and copy, as Shift+drag does, including while a remote program is using the mouse."],
     ["Double-click", "Select a word."],
     ["Triple-click", "Select a whole line."],
-    ["Enter", "Copy and clear a selection made with the mouse, as the Windows console does. With no such selection it is an ordinary Enter."],
+    ["Enter", "With “Enter copies a mouse selection” switched on in ⚙ Settings: copy and clear a selection made with the mouse, as the Windows console does. Otherwise, and with no such selection, it is an ordinary Enter."],
     ["Right-click", "Copy the selection; paste text when nothing is selected. A screenshot or copied files are never uploaded from a right-click: paste those with Ctrl+V."],
     ["Ctrl+C", "Copy the selection with its common leading indentation removed, so pasted commands run. Sends SIGINT when nothing is selected."],
     ["Ctrl+Shift+C", "Copy the selection exactly, indentation included."],
@@ -2885,6 +3154,7 @@ const HELP_SECTIONS = [
   ]],
   ["Terminal · pasting and scrolling", [
     ["Ctrl+V", "Paste clipboard text. An image or copied file goes to the remote folder instead. Every paste has control characters such as Escape taken out first, so pasted text cannot act as keystrokes; tabs and line breaks are kept."],
+    ["Copying from tmux or vim", "Programs on the server can put text on this computer's clipboard (OSC 52) once that is switched on in ⚙ Settings. They can never read it."],
     ["Ctrl+Shift+V", "Paste clipboard text."],
     ["Shift+Insert", "Paste clipboard text."],
     ["Wheel", "Scroll the scrollback; 10000 lines are kept per session."],
@@ -2935,6 +3205,40 @@ const HELP_SECTIONS = [
     ["Upload files / Upload folder", "Pick local items with a dialog instead."],
   ]],
 ];
+
+// Each change is kept as it is made; there is nothing to save and nothing to lose by
+// closing the dialog.
+$("terminal-settings").onclick = () => {
+  const list = document.createElement("div");
+  list.className = "settings-list";
+  const toggle = (name, label, detail) => {
+    const item = document.createElement("div");
+    item.className = "settings-item";
+    const wrap = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = settings[name];
+    box.dataset.setting = name;
+    box.onchange = () => changeSettings({ [name]: box.checked });
+    wrap.append(box, document.createTextNode(label));
+    const note = document.createElement("small");
+    note.textContent = detail;
+    item.append(wrap, note);
+    return item;
+  };
+  list.append(
+    toggle("enterCopiesSelection", "Enter copies a mouse selection",
+      "The Windows console habit: Enter straight after selecting with the mouse copies the selection instead of going to the shell. Off, Enter is always Enter. Ctrl+C, right-click and Shift+drag copy either way."),
+    toggle("remoteClipboard", "Let programs on the server copy to this computer's clipboard",
+      "For copying from tmux or vim over SSH. Anything the server prints can then replace your clipboard, so each copy is announced in the status line. Programs can never read your clipboard, whatever this says."),
+    toggle("confirmClose", "Ask before closing a connected tab or window",
+      "Closing ends the session and anything running in its terminal. Off, a tab or window that is only connected closes at once. One with a transfer running or unsaved text in the editor is always asked about."),
+  );
+  const note = document.createElement("span");
+  note.className = "modal-note";
+  note.textContent = "Saved on this computer, for every window and connection.";
+  showModal("Terminal settings", list, [{ label: "Done", primary: true, run: closeModal }], null, { note });
+};
 
 $("terminal-help").onclick = () => {
   // One grid for every section so the key column lines up throughout.
@@ -3032,7 +3336,7 @@ addEventListener("keydown", (event) => {
   if (inWorkspace) {
     if (control && event.shiftKey && lower === "w") {
       event.preventDefault();
-      if (workbench.activeId) closeSession(workbench.activeId);
+      if (workbench.activeId) requestCloseSession(workbench.activeId);
       return;
     }
     if (control && (key === "PageDown" || key === "PageUp")) {

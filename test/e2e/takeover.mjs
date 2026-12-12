@@ -12,6 +12,10 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 
+// The application draws its terminal on the graphics card unless told otherwise;
+// the end-to-end tests all run it with the plain renderer, whose text they can read.
+process.env.SSH_WORKBENCH_DOM_TERMINAL = "1";
+
 const repository = path.resolve(import.meta.dirname, "..", "..");
 const distribution = path.join(repository, "node_modules", "electron", "dist");
 const electron = path.join(distribution, "electron");
